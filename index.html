@@ -228,7 +228,7 @@ td input{padding:6px 8px}
         <div class="panel" id="tImport" hidden>
           <div class="sync">
             <h3>與班表比對</h3>
-            <div class="small muted">讀取排班系統<b>已公告</b>的班表，和帳號中心「護理」類別的帳號比對。班表沒有存員編，所以用<b>姓名</b>比對。只會列出差異，你勾選並按下按鈕後才會寫入。</div>
+            <div class="small muted">讀取排班系統<b>已公告</b>的班表，和帳號中心「護理」類別及助理員的帳號比對。班表沒有存員編，所以用<b>姓名</b>比對。只會列出差異，你勾選並按下按鈕後才會寫入。</div>
             <div class="row">
               <label class="row" style="gap:6px">月份 <input type="month" id="syMonth" style="width:auto"></label>
               <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="syAide" style="width:auto" checked> 含助理員班表</label>
@@ -621,14 +621,19 @@ $("syBtn").onclick = async () => {
     if (!cur[0].ok) throw new Error(`${m} 護理師班表${cur[0].reason}，請改選已公告的月份`);
     const notes = [];
     jobs.forEach((j, i) => { if (!res[i].ok) notes.push(`${j[1]} ${j[2]}班表${res[i].reason}`); });
-    SY = analyse(m, pm, cur, prev, prev.some(r => r.ok));
+    // 助理員班表讀取狀態(jobs 第 3、4 項);沒讀到就不判斷助理員帳號,避免誤列
+    const aide = withAide ? { cur: !!res[2].ok, prev: !!res[3].ok } : null;
+    SY = analyse(m, pm, cur, prev, prev.some(r => r.ok), aide);
     SY.notes = notes;
     renderSync();
   } catch (e) { $("syOut").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
   finally { $("syBtn").disabled = false; }
 };
 
-function analyse(m, pm, cur, prev, hasPrev) {
+// 助理員帳號:類別或職稱含「助理員」「護佐」(例:類別「急診助理員」、或類別「護理」職稱「助理員」)
+const isAideAcct = u => /助理員|護佐/.test(String(u.cat || "") + String(u.title || ""));
+
+function analyse(m, pm, cur, prev, hasPrev, aide) {
   const inSched = new Map();          // key → 班表上的人（本月優先）
   const leaveMark = new Map();        // key → 離職/留停標記
   cur.filter(r => r.ok).forEach(r => r.people.forEach(p => {
@@ -646,11 +651,15 @@ function analyse(m, pm, cur, prev, hasPrev) {
     if (!u) add.push(p);
     else if (!u.active) revive.push({ p, u });
   });
-  USERS.filter(u => u.active && u.cat === SY_CAT && u.empId !== ME.empId).forEach(u => {
+  USERS.filter(u => u.active && u.empId !== ME.empId).forEach(u => {
+    const aideAcct = isAideAcct(u);
+    if (aideAcct) { if (!aide || !aide.cur) return; }   // 助理員:要有讀到本月助理員班表才判斷
+    else if (u.cat !== SY_CAT) return;                  // 其他人:維持只比對「護理」類別
+    const hp = aideAcct ? aide.prev : hasPrev;
     const k = nameKey(u.name);
     if (inSched.has(k)) return;
-    if (hasPrev && inPrev.has(k) && !leaveMark.has(k)) return;   // 上個月還在班表上、也沒標離職/留停，先不列
-    gone.push({ u, why: leaveMark.get(k) || (hasPrev ? "本月、上月班表都沒有" : "本月班表沒有（上月未公告，無法確認兩個月）") });
+    if (hp && inPrev.has(k) && !leaveMark.has(k)) return;   // 上個月還在班表上、也沒標離職/留停，先不列
+    gone.push({ u, why: leaveMark.get(k) || (hp ? "本月、上月班表都沒有" : "本月班表沒有（上月未公告，無法確認兩個月）") });
   });
   // 可能同一人：只在班表的姓名 vs 只在帳號中心的姓名，差一個字
   const pairs = [];
@@ -696,7 +705,7 @@ function renderSync() {
     `</tbody></table></div><div class="row"><button class="btn sm" type="button" id="syPairBtn">改成班表姓名</button></div></div>`);
 
   if (S.gone.length) o.push(`<div class="grp"><h4>④ 帳號啟用中、班表上沒有 <span class="chip warn">待確認 ${S.gone.length}</span></h4>
-    <div class="small muted">只列「護理」類別。可能是離職、留停、長假，或在其他單位支援。確認不需要再登入的才勾選停用；停用後所有程式都無法登入，之後可以再重新啟用。</div>
+    <div class="small muted">列「護理」類別，以及助理員（需勾選「含助理員班表」）。事務員等沒有班表的人員不會列在這裡，請到「人員」分頁手動停用。可能是離職、留停、長假，或在其他單位支援。確認不需要再登入的才勾選停用；停用後所有程式都無法登入，之後可以再重新啟用。</div>
     <div class="tbl-wrap"><table><thead><tr><th></th><th>員編</th><th>姓名</th><th>職稱</th><th>原因</th><th>最後登入</th></tr></thead><tbody>` +
     S.gone.map((x, i) => `<tr><td><input type="checkbox" data-gone="${i}" aria-label="停用 ${esc(x.u.name)}"></td>
       <td class="mono nw">${esc(x.u.empId)}</td><td class="nw">${esc(x.u.name)}</td><td class="small nw">${esc(x.u.title || "")}</td>
