@@ -119,6 +119,14 @@ td input{padding:6px 8px}
 .permgrp{display:grid;gap:6px;align-content:start;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .permgrp label{display:flex;gap:8px;align-items:flex-start;font-size:14px;cursor:pointer}
 .permgrp input{width:auto;margin-top:4px}
+.sync{border:1px solid var(--line);border-radius:var(--r);padding:14px;display:grid;gap:12px;background:var(--surface)}
+.sync h3{margin:0;font-size:15px}
+#syOut{display:grid;gap:20px}
+.sync .grp{display:grid;gap:8px}
+.sync .grp h4{margin:0;font-size:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.sync td input[type=checkbox]{width:auto}
+.sync td input.mono{width:9em}
+.sync td input.ttl{width:8em}
 .confirm{background:var(--alert-soft);color:var(--alert);border-radius:8px;padding:10px 12px;display:grid;gap:8px;font-size:14px}
 .toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:9px 16px;border-radius:999px;font-size:14px;z-index:20}
 @media (prefers-reduced-motion:no-preference){.sheet .card{animation:up .18s ease-out}@keyframes up{from{transform:translateY(12px);opacity:.6}}}
@@ -218,6 +226,16 @@ td input{padding:6px 8px}
         </div>
 
         <div class="panel" id="tImport" hidden>
+          <div class="sync">
+            <h3>與班表比對</h3>
+            <div class="small muted">讀取排班系統<b>已公告</b>的班表，和帳號中心「護理」類別的帳號比對。班表沒有存員編，所以用<b>姓名</b>比對。只會列出差異，你勾選並按下按鈕後才會寫入。</div>
+            <div class="row">
+              <label class="row" style="gap:6px">月份 <input type="month" id="syMonth" style="width:auto"></label>
+              <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="syAide" style="width:auto" checked> 含助理員班表</label>
+              <button class="btn sm" type="button" id="syBtn">讀取班表比對</button>
+            </div>
+            <div id="syOut"></div>
+          </div>
           <div class="small muted">從 Excel 複製「員編、姓名、類別、職稱」四欄（可含標題列）貼在下面。已經有的員編只更新姓名、類別、職稱，不會動到權限和 PIN；新的員編用員編當密碼登入。類別請填：護理、醫師、PGY／學員、其他。</div>
           <textarea id="imText" rows="8" placeholder="員編	姓名	類別	職稱&#10;12345	王小明	醫師	主治醫師&#10;P1102	林小華	PGY／學員	PGY1"></textarea>
           <div class="small" id="imPrev"></div>
@@ -555,6 +573,193 @@ $("imBtn").onclick = async () => {
     loadAdmin();
   } catch (err) { toast(err.message); $("imBtn").disabled = false; }
 };
+
+/* ========= 管理：與班表比對 =========
+   班表存在排班系統的 Firebase（schedules/{YYYY-MM}、aide-schedules/{YYYY-MM}），
+   只讀「已公告」的 meta 與 data/staff，不讀班別內容。班表沒有員編，用姓名比對。
+   寫入一律走帳號中心原本的 adminImport / adminSave，由後端驗證管理者權限。 */
+const FB_DB = "https://cych-ed-scheduling-default-rtdb.asia-southeast1.firebasedatabase.app";
+const SY_CAT = "護理";
+let SY = null;
+const nameKey = s => String(s ?? "").replace(/[\s\u3000()（）*＊#＃\-－_.．·・]/g, "").trim();
+function ymNow() { const d = new Date(Date.now() + 8 * 36e5); return d.toISOString().slice(0, 7); }
+function ymPrev(m) { const [y, mm] = m.split("-").map(Number); const d = new Date(Date.UTC(y, mm - 2, 1)); return d.toISOString().slice(0, 7); }
+$("syMonth").value = ymNow();
+
+async function fbGet(path) {
+  const r = await fetch(`${FB_DB}/${path}.json`, { cache: "no-store" });
+  if (r.status === 401 || r.status === 403) throw new Error("班表資料庫不允許讀取（權限設定），請洽排班系統");
+  if (!r.ok) throw new Error("讀不到班表（" + r.status + "），請稍後再試");
+  return r.json();
+}
+/* 回傳 {ok, people:[{name,key,level,status,src}], reason} */
+async function loadRoster(base, m, src) {
+  const meta = await fbGet(`${base}/${m}/meta`);
+  if (meta && meta.status === "withdrawn") return { ok: false, reason: "調整中（已撤回公告）" };
+  let staff = await fbGet(`${base}/${m}/data/staff`);
+  if (!staff) return { ok: false, reason: "尚未公告" };
+  if (!Array.isArray(staff)) staff = Object.values(staff);
+  const people = staff.filter(p => p && p.name && !/^(總計|合計)$/.test(p.name))
+    .map(p => ({ name: String(p.name).trim(), key: nameKey(p.name), level: p.level || "", status: p.status || "active", src }));
+  return { ok: true, people };
+}
+function oneCharOff(a, b) {
+  if (!a || !b || a === b) return false;
+  if (a.length === b.length) { let d = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && ++d > 1) return false; return d === 1; }
+  return a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a)) && Math.abs(a.length - b.length) === 1;
+}
+
+$("syBtn").onclick = async () => {
+  const m = $("syMonth").value; if (!m) return toast("請先選月份");
+  const pm = ymPrev(m), withAide = $("syAide").checked;
+  $("syBtn").disabled = true; $("syOut").innerHTML = `<div class="small muted">讀取中…</div>`;
+  try {
+    const jobs = [["schedules", m, "護理師"], ["schedules", pm, "護理師"]];
+    if (withAide) jobs.push(["aide-schedules", m, "助理員"], ["aide-schedules", pm, "助理員"]);
+    const res = await Promise.all(jobs.map(j => loadRoster(...j).catch(e => { throw e; })));
+    const cur = res.filter((r, i) => jobs[i][1] === m), prev = res.filter((r, i) => jobs[i][1] === pm);
+    if (!cur[0].ok) throw new Error(`${m} 護理師班表${cur[0].reason}，請改選已公告的月份`);
+    const notes = [];
+    jobs.forEach((j, i) => { if (!res[i].ok) notes.push(`${j[1]} ${j[2]}班表${res[i].reason}`); });
+    SY = analyse(m, pm, cur, prev, prev.some(r => r.ok));
+    SY.notes = notes;
+    renderSync();
+  } catch (e) { $("syOut").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; }
+  finally { $("syBtn").disabled = false; }
+};
+
+function analyse(m, pm, cur, prev, hasPrev) {
+  const inSched = new Map();          // key → 班表上的人（本月優先）
+  const leaveMark = new Map();        // key → 離職/留停標記
+  cur.filter(r => r.ok).forEach(r => r.people.forEach(p => {
+    if (/離職|resign|left/i.test(p.status)) { leaveMark.set(p.key, "班表標記離職"); return; }
+    if (/留停|leave|suspend/i.test(p.status)) leaveMark.set(p.key, "班表標記留停");
+    if (!inSched.has(p.key)) inSched.set(p.key, p);
+  }));
+  const inPrev = new Set();
+  prev.filter(r => r.ok).forEach(r => r.people.forEach(p => { if (!/離職|resign|left/i.test(p.status)) inPrev.add(p.key); }));
+
+  const byKey = new Map(); USERS.forEach(u => byKey.set(nameKey(u.name), u));
+  const add = [], revive = [], gone = [];
+  inSched.forEach((p, k) => {
+    const u = byKey.get(k);
+    if (!u) add.push(p);
+    else if (!u.active) revive.push({ p, u });
+  });
+  USERS.filter(u => u.active && u.cat === SY_CAT && u.empId !== ME.empId).forEach(u => {
+    const k = nameKey(u.name);
+    if (inSched.has(k)) return;
+    if (hasPrev && inPrev.has(k) && !leaveMark.has(k)) return;   // 上個月還在班表上、也沒標離職/留停，先不列
+    gone.push({ u, why: leaveMark.get(k) || (hasPrev ? "本月、上月班表都沒有" : "本月班表沒有（上月未公告，無法確認兩個月）") });
+  });
+  // 可能同一人：只在班表的姓名 vs 只在帳號中心的姓名，差一個字
+  const pairs = [];
+  add.slice().forEach(p => {
+    const hit = gone.filter(g => oneCharOff(p.key, nameKey(g.u.name)));
+    if (hit.length === 1) {
+      pairs.push({ p, u: hit[0].u });
+      add.splice(add.indexOf(p), 1);
+      gone.splice(gone.indexOf(hit[0]), 1);
+    }
+  });
+  return { m, pm, add, revive, gone, pairs, total: inSched.size };
+}
+
+function renderSync() {
+  const S = SY, o = [];
+  o.push(`<div class="row small"><span class="chip brand">${esc(S.m)} 班表 ${S.total} 人</span>` +
+    (S.notes.length ? S.notes.map(n => `<span class="chip warn">${esc(n)}</span>`).join("") : "") + `</div>`);
+  const none = !S.add.length && !S.revive.length && !S.gone.length && !S.pairs.length;
+  if (none) { o.push(`<div class="msg ok">帳號中心和班表一致，沒有需要處理的差異。</div>`); $("syOut").innerHTML = o.join(""); return; }
+
+  if (S.add.length) o.push(`<div class="grp"><h4>① 班表有、帳號中心沒有 <span class="chip">${S.add.length}</span></h4>
+    <div class="small muted">班表沒有員編，請填上員編才能建立。建立後沒有任何權限，需要的權限請到「人員」分頁勾選。</div>
+    <div class="tbl-wrap"><table><thead><tr><th></th><th>姓名</th><th>班表</th><th>員編</th><th>職稱</th></tr></thead><tbody>` +
+    S.add.map((p, i) => `<tr><td><input type="checkbox" data-add="${i}" aria-label="建立 ${esc(p.name)}"></td>
+      <td class="nw">${esc(p.name)}</td><td class="nw small">${esc(p.src)}${p.level ? "・" + esc(p.level) : ""}${p.status !== "active" ? ` <span class="chip warn">${esc(p.status)}</span>` : ""}</td>
+      <td><input class="mono" data-addid="${i}" placeholder="員編" autocomplete="off"></td>
+      <td><input class="ttl" data-addttl="${i}" value="${esc(p.src)}"></td></tr>`).join("") +
+    `</tbody></table></div><div class="row"><button class="btn sm" type="button" id="syAddBtn">建立勾選的帳號</button><span class="small" id="syAddMsg"></span></div></div>`);
+
+  if (S.revive.length) o.push(`<div class="grp"><h4>② 班表有、但帳號已停用 <span class="chip">${S.revive.length}</span></h4>
+    <div class="small muted">可能是復職或留停回來。重新啟用會保留原本的權限和 PIN。</div>
+    <div class="tbl-wrap"><table><thead><tr><th></th><th>員編</th><th>姓名</th><th>班表</th></tr></thead><tbody>` +
+    S.revive.map((x, i) => `<tr><td><input type="checkbox" data-rev="${i}" checked aria-label="啟用 ${esc(x.u.name)}"></td>
+      <td class="mono nw">${esc(x.u.empId)}</td><td class="nw">${esc(x.u.name)}</td><td class="small nw">${esc(x.p.src)}${x.p.level ? "・" + esc(x.p.level) : ""}</td></tr>`).join("") +
+    `</tbody></table></div><div class="row"><button class="btn sm" type="button" id="syRevBtn">重新啟用勾選的帳號</button></div></div>`);
+
+  if (S.pairs.length) o.push(`<div class="grp"><h4>③ 可能是同一人（姓名差一個字）<span class="chip">${S.pairs.length}</span></h4>
+    <div class="small muted">可能是改名或其中一邊打錯字。確定是同一人再勾選，會把帳號中心的姓名改成班表的寫法。</div>
+    <div class="tbl-wrap"><table><thead><tr><th></th><th>員編</th><th>帳號中心姓名</th><th>班表姓名</th></tr></thead><tbody>` +
+    S.pairs.map((x, i) => `<tr><td><input type="checkbox" data-pair="${i}" aria-label="改名 ${esc(x.u.name)}"></td>
+      <td class="mono nw">${esc(x.u.empId)}</td><td class="nw">${esc(x.u.name)}</td><td class="nw"><b>${esc(x.p.name)}</b></td></tr>`).join("") +
+    `</tbody></table></div><div class="row"><button class="btn sm" type="button" id="syPairBtn">改成班表姓名</button></div></div>`);
+
+  if (S.gone.length) o.push(`<div class="grp"><h4>④ 帳號啟用中、班表上沒有 <span class="chip warn">待確認 ${S.gone.length}</span></h4>
+    <div class="small muted">只列「護理」類別。可能是離職、留停、長假，或在其他單位支援。確認不需要再登入的才勾選停用；停用後所有程式都無法登入，之後可以再重新啟用。</div>
+    <div class="tbl-wrap"><table><thead><tr><th></th><th>員編</th><th>姓名</th><th>職稱</th><th>原因</th><th>最後登入</th></tr></thead><tbody>` +
+    S.gone.map((x, i) => `<tr><td><input type="checkbox" data-gone="${i}" aria-label="停用 ${esc(x.u.name)}"></td>
+      <td class="mono nw">${esc(x.u.empId)}</td><td class="nw">${esc(x.u.name)}</td><td class="small nw">${esc(x.u.title || "")}</td>
+      <td class="small">${/離職/.test(x.why) ? `<span class="chip alert">${esc(x.why)}</span>` : /留停/.test(x.why) ? `<span class="chip warn">${esc(x.why)}</span>` : esc(x.why)}</td>
+      <td class="small nw">${esc(x.u.lastLogin || "從未登入")}</td></tr>`).join("") +
+    `</tbody></table></div><div class="row"><button class="btn danger sm" type="button" id="syGoneBtn">停用勾選的帳號</button></div></div>`);
+
+  $("syOut").innerHTML = o.join("");
+  // 填了員編就自動勾選
+  $("syOut").querySelectorAll("[data-addid]").forEach(inp => inp.addEventListener("input", () => {
+    const cb = $("syOut").querySelector(`[data-add="${inp.dataset.addid}"]`); if (cb) cb.checked = !!inp.value.trim();
+  }));
+  const on = (id, fn) => { const b = $(id); if (b) b.onclick = () => runSync(b, fn); };
+  on("syAddBtn", syncAdd); on("syRevBtn", () => syncSave("rev")); on("syPairBtn", () => syncSave("pair")); on("syGoneBtn", () => syncSave("gone"));
+}
+
+async function runSync(btn, fn) {
+  btn.disabled = true;
+  try { const done = await fn(); if (done) { await loadAdmin(); $("syBtn").click(); } }
+  catch (e) { toast(e.message); }
+  finally { btn.disabled = false; }
+}
+async function syncAdd() {
+  const rows = [], errs = [], seen = new Set();
+  $("syOut").querySelectorAll("[data-add]:checked").forEach(cb => {
+    const i = +cb.dataset.add, p = SY.add[i];
+    const id = $("syOut").querySelector(`[data-addid="${i}"]`).value.trim();
+    const title = $("syOut").querySelector(`[data-addttl="${i}"]`).value.trim();
+    if (!id) return errs.push(`${p.name} 沒填員編`);
+    if (!/^[A-Za-z0-9]{3,12}$/.test(id)) return errs.push(`${p.name} 的員編格式不對`);
+    const u = USERS.find(x => x.empId.toUpperCase() === id.toUpperCase());
+    if (u) return errs.push(`員編 ${id} 已經是 ${u.name} 的帳號`);
+    if (seen.has(id.toUpperCase())) return errs.push(`員編 ${id} 重複`);
+    seen.add(id.toUpperCase());
+    rows.push({ empId: id, name: p.name, cat: SY_CAT, title });
+  });
+  if (errs.length) { $("syAddMsg").innerHTML = `<span style="color:var(--alert)">${esc(errs.join("；"))}</span>`; return false; }
+  if (!rows.length) { toast("請先勾選並填員編"); return false; }
+  if (!confirm(`建立 ${rows.length} 個帳號？\n\n${rows.map(r => r.empId + " " + r.name).join("\n")}`)) return false;
+  const r = await api("adminImport", { token: tok(), rows });
+  if (!r.ok) throw new Error(r.error);
+  toast(`已建立 ${r.added} 個帳號`); return true;
+}
+async function syncSave(kind) {
+  const pick = { rev: "data-rev", pair: "data-pair", gone: "data-gone" }[kind];
+  const list = [...$("syOut").querySelectorAll(`[${pick}]:checked`)].map(cb => +cb.getAttribute(pick));
+  if (!list.length) { toast("請先勾選"); return false; }
+  const items = list.map(i => kind === "rev" ? SY.revive[i] : kind === "pair" ? SY.pairs[i] : SY.gone[i]);
+  const verb = { rev: "重新啟用", pair: "改成班表姓名", gone: "停用" }[kind];
+  const lines = items.map(x => `${x.u.empId} ${x.u.name}` + (kind === "pair" ? ` → ${x.p.name}` : ""));
+  if (!confirm(`${verb} ${items.length} 個帳號？\n\n${lines.join("\n")}`)) return false;
+  let ok = 0; const fail = [];
+  for (const x of items) {
+    const user = { empId: x.u.empId, name: kind === "pair" ? x.p.name : x.u.name, cat: x.u.cat, title: x.u.title, perms: x.u.perms, note: x.u.note || "",
+      active: kind === "gone" ? false : kind === "rev" ? true : x.u.active };
+    if (kind === "gone") user.note = [user.note, `班表比對停用 ${SY.m}`].filter(Boolean).join("；");
+    try { const r = await api("adminSave", { token: tok(), user }); if (!r.ok) throw new Error(r.error); ok++; }
+    catch (e) { fail.push(`${x.u.name}：${e.message}`); }
+  }
+  toast(`${verb} ${ok} 個` + (fail.length ? `，失敗 ${fail.length}` : ""));
+  if (fail.length) alert("以下沒有成功：\n" + fail.join("\n"));
+  return ok > 0;
+}
 
 /* ========= 管理：紀錄 ========= */
 async function loadLog() {
